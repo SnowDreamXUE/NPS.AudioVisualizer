@@ -47,6 +47,7 @@ internal sealed class VisualizerState
     private readonly float[] _targetR = new float[Bands];
     private long _staleSince;
     private const long StaleForceMs = 600;
+    private const float LiveThreshold = 0.02f;
 
     private const float Attack = 0.55f;   // 上升快：跟得住节拍
     private const float Release = 0.10f;  // 下落慢：尾巴自然
@@ -73,7 +74,7 @@ internal sealed class VisualizerState
             m *= gain; l *= gain; r *= gain;
 
             if (m != _prevM[i] || l != _prevL[i] || r != _prevR[i]) changed = true;
-            if (m > 0.02f || l > 0.02f || r > 0.02f) anyLive = true;
+            if (m > LiveThreshold || l > LiveThreshold || r > LiveThreshold) anyLive = true;
             _prevM[i] = m; _prevL[i] = l; _prevR[i] = r;
             _targetM[i] = m; _targetL[i] = l; _targetR[i] = r;
         }
@@ -106,13 +107,22 @@ internal sealed class VisualizerState
         return target > s ? s + (target - s) * Attack : s + (target - s) * Release;
     }
 
+    /// <summary>当前样式的目标频段是否仍有输入，用于开始频谱过渡。</summary>
+    public bool HasSpectrumInput(bool dual)
+    {
+        var primary = dual ? _targetL : _targetM;
+        for (int i = 0; i < Bands; i++)
+            if (primary[i] > LiveThreshold || (dual && _targetR[i] > LiveThreshold)) return true;
+        return false;
+    }
+
     /// <summary>当前是否有有效音频（用于「监听中 / 无音频」指示与双声道中线的亮灭）。</summary>
     public bool IsLive
     {
         get
         {
             for (int i = 0; i < Bands; i++)
-                if (Smooth[i] > 0.02f || SmoothL[i] > 0.02f || SmoothR[i] > 0.02f) return true;
+                if (Smooth[i] > LiveThreshold || SmoothL[i] > LiveThreshold || SmoothR[i] > LiveThreshold) return true;
             return false;
         }
     }

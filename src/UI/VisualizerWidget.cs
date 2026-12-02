@@ -10,10 +10,14 @@ namespace NPS.AudioVisualizer;
 internal sealed class VisualizerWidget : IAutoWidthWidget
 {
     private const float PadX = 4f;
+    private const float SpectrumTransitionMs = 180f;
 
     private readonly AudioVisualizerPlugin _plugin;
     private readonly VisualizerDetailPage _detail;
     private IPluginHost? _host;
+    private long? _lastSpectrumTick;
+    private float _spectrumProgress;
+    private bool _hadSpectrumInput;
 
     public VisualizerWidget(AudioVisualizerPlugin plugin)
     {
@@ -41,76 +45,96 @@ internal sealed class VisualizerWidget : IAutoWidthWidget
 
         var st = _plugin.State;
         st.Feed(frame.Bars, _plugin.Stereo.FrontL, _plugin.Stereo.FrontR); // 只当帧读取
+        bool dual = st.Style == VisualizerState.StyleDual;
+        float bars = UpdateSpectrumVisibility(st.HasSpectrumInput(dual));
+        byte barAlpha = (byte)(frame.Alpha * bars);
 
         var content = WidgetKit.ContentRect(rect);
         float inset = PadX - WidgetKit.AutoPadX;
         float spectrumLeft = content.Left + inset;
         float spectrumWidth = content.Width - inset * 2f;
-        float bottom = content.Bottom - 3f;
         float maxH = Math.Max(6f, content.Height - 6f);
         var (barW, gap) = BarMetrics.For(st.Thickness, detail: false);
         bool glow = SpectrumPaint.UseGlow(st);
 
         // 双声道：上左下右，无声音时居中一条线
-        if (st.Style == VisualizerState.StyleDual)
+        if (dual)
         {
-            DrawDual(canvas, rect, frame, st, maxH, barW, gap, glow);
+            DrawDual(canvas, rect, frame, st, maxH, barW, gap, glow, bars, barAlpha);
             return;
         }
 
         // 柱形
-        if (!st.IsLive)
+        float lineY = content.Bottom - 1f;
+        if (bars < 1f)
         {
             using var line = new SKPaint
             {
                 IsAntialias = true,
-                Color = frame.Theme.SubTextColor.WithAlpha((byte)(frame.Alpha * 0.55f)),
+                Color = frame.Theme.SubTextColor.WithAlpha((byte)(frame.Alpha * 0.55f * (1f - bars))),
             };
-            canvas.DrawRect(spectrumLeft, content.Bottom - 1f, spectrumWidth, 1f, line);
-            return;
+            canvas.DrawRect(spectrumLeft, lineY, spectrumWidth, 1f, line);
         }
+        if (barAlpha == 0) return;
 
+        float bottom = lineY - 2f * bars;
         float radius = Math.Min(1.8f, barW * 0.4f);
         for (int i = 0; i < VisualizerState.Bands; i++)
         {
-            float v = st.Smooth[i];
-            float h = v * maxH;
+            float h = st.Smooth[i] * maxH * bars;
             float x = spectrumLeft + i * (barW + gap);
             SpectrumPaint.DrawGlowBar(canvas, new SKRect(x, bottom - h, x + barW, bottom),
-                radius, SpectrumPaint.ColorFor(st, i, frame), frame.Alpha, glow);
+                radius, SpectrumPaint.ColorFor(st, i, frame), barAlpha, glow);
         }
+    }
+
+    private float UpdateSpectrumVisibility(bool hasSpectrumInput)
+    {
+        long now = Environment.TickCount64;
+        if (_lastSpectrumTick is long lastTick)
+        {
+            // 两帧之间沿用上一帧的方向，输入恢复时从当前进度反向过渡。
+            float step = (now - lastTick) / SpectrumTransitionMs;
+            _spectrumProgress = Math.Clamp(_spectrumProgress + (_hadSpectrumInput ? step : -step), 0f, 1f);
+        }
+        else
+        {
+            _spectrumProgress = hasSpectrumInput ? 1f : 0f;
+        }
+        _lastSpectrumTick = now;
+        _hadSpectrumInput = hasSpectrumInput;
+        return _spectrumProgress * _spectrumProgress * (3f - 2f * _spectrumProgress);
     }
 
     /// <summary>双声道：上半左耳、下半右耳；无声音时居中一条线（主题文字色，深色主题下即白线）。</summary>
     private static void DrawDual(SKCanvas canvas, SKRect rect, WidgetFrame frame, VisualizerState st,
-        float maxH, float barW, float gap, bool glow)
+        float maxH, float barW, float gap, bool glow, float bars, byte barAlpha)
     {
         float cy = rect.MidY;
         float half = Math.Max(3f, maxH * 0.5f - 1.5f);
 
-        if (!st.IsLive)
-        {
-            using var line = new SKPaint { IsAntialias = true, Color = frame.Theme.TextColor.WithAlpha((byte)(frame.Alpha * 0.9f)) };
-            canvas.DrawRect(rect.Left + 3f, cy - 0.8f, rect.Width - 6f, 1.6f, line);
-            return;
-        }
+        float idle = 1f - bars;
+        float lineHeight = 1f + 0.6f * idle;
+        float lineOpacity = 0.25f + 0.65f * idle;
+        using (var line = new SKPaint { IsAntialias = true, Color = frame.Theme.TextColor.WithAlpha((byte)(frame.Alpha * lineOpacity)) })
+            canvas.DrawRect(rect.Left + 3f, cy - lineHeight * 0.5f, rect.Width - 6f, lineHeight, line);
+        if (barAlpha == 0) return;
 
-        // 有声音：弱化中线 + 上左下右两组镜像柱
-        using (var sep = new SKPaint { IsAntialias = true, Color = frame.Theme.TextColor.WithAlpha((byte)(frame.Alpha * 0.25f)) })
-            canvas.DrawRect(rect.Left + 3f, cy - 0.5f, rect.Width - 6f, 1f, sep);
-
+        float offset = 2f * bars;
         float radius = Math.Min(1.6f, barW * 0.4f);
         for (int i = 0; i < VisualizerState.Bands; i++)
         {
             float x = rect.Left + PadX + i * (barW + gap);
-            float vl = st.SmoothL[i], vr = st.SmoothR[i];
+            float leftHeight = Math.Max(1f, st.SmoothL[i] * half) * bars;
+            float rightHeight = Math.Max(1f, st.SmoothR[i] * half) * bars;
+            var color = SpectrumPaint.ColorFor(st, i, frame);
 
             SpectrumPaint.DrawGlowBar(canvas,
-                new SKRect(x, cy - 2f - Math.Max(1f, vl * half), x + barW, cy - 2f),
-                radius, SpectrumPaint.ColorFor(st, i, frame), frame.Alpha, glow);
+                new SKRect(x, cy - offset - leftHeight, x + barW, cy - offset),
+                radius, color, barAlpha, glow);
             SpectrumPaint.DrawGlowBar(canvas,
-                new SKRect(x, cy + 2f, x + barW, cy + 2f + Math.Max(1f, vr * half)),
-                radius, SpectrumPaint.ColorFor(st, i, frame), frame.Alpha, glow);
+                new SKRect(x, cy + offset, x + barW, cy + offset + rightHeight),
+                radius, color, barAlpha, glow);
         }
     }
 
